@@ -1,21 +1,41 @@
+import os
+
 from flasgger import Swagger
 from flask import Flask, jsonify, request
 
+import db
+
 app = Flask(__name__)
+app.config.from_mapping(
+    DATABASE=os.path.join(app.instance_path, "chamados.sqlite"),
+)
+
+db.init_app(app)
 
 swagger_template = {
     "swagger": "2.0",
     "info": {
         "title": "API de Chamados de Suporte",
-        "description": "API REST para cadastro, listagem, consulta, atualização e exclusão de chamados de suporte em memória.",
-        "version": "1.0.0",
+        "description": "API REST para cadastro, listagem, consulta, atualização e exclusão de chamados de suporte com persistência em SQLite.",
+        "version": "2.0.0",
     },
 }
 
 swagger = Swagger(app, template=swagger_template)
 
-chamados = []
-proximo_id = 1
+
+def validar_chamado(dados, campos_obrigatorios):
+    if not isinstance(dados, dict):
+        return None, "O corpo da requisição deve ser um objeto JSON válido."
+
+    dados_validados = {}
+    for campo in campos_obrigatorios:
+        valor = dados.get(campo)
+        if not isinstance(valor, str) or not valor.strip():
+            return None, f"O campo '{campo}' é obrigatório e deve ser um texto não vazio."
+        dados_validados[campo] = valor.strip()
+
+    return dados_validados, None
 
 
 @app.get("/")
@@ -45,7 +65,7 @@ def inicio():
 def criar_chamado():
     """
     Cadastrar um novo chamado
-    Cria um chamado em memória com identificador único e status inicial aberto.
+    Persiste um novo chamado no SQLite com identificador gerado automaticamente e status inicial aberto.
     ---
     tags:
       - Chamados
@@ -98,30 +118,55 @@ def criar_chamado():
             status:
               type: string
               example: "aberto"
+      400:
+        description: Dados inválidos ou campos obrigatórios ausentes
+        schema:
+          type: object
+          properties:
+            mensagem:
+              type: string
+              example: "O campo 'titulo' é obrigatório e deve ser um texto não vazio."
     """
-    global proximo_id
-    dados = request.get_json()
+    dados, erro = validar_chamado(
+        request.get_json(silent=True),
+        ["titulo", "descricao", "solicitante", "prioridade"],
+    )
+    if erro:
+        return {"mensagem": erro}, 400
 
-    chamado = {
-        "id": proximo_id,
-        "titulo": dados["titulo"],
-        "descricao": dados["descricao"],
-        "solicitante": dados["solicitante"],
-        "prioridade": dados["prioridade"],
-        "status": "aberto",
-    }
+    conexao = db.get_db()
+    with conexao:
+        cursor = conexao.execute(
+            """
+            INSERT INTO chamados (titulo, descricao, solicitante, prioridade)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                dados["titulo"],
+                dados["descricao"],
+                dados["solicitante"],
+                dados["prioridade"],
+            ),
+        )
+        chamado_id = cursor.lastrowid
 
-    chamados.append(chamado)
-    proximo_id += 1
+    chamado = conexao.execute(
+        """
+        SELECT id, titulo, descricao, solicitante, prioridade, status
+        FROM chamados
+        WHERE id = ?
+        """,
+        (chamado_id,),
+    ).fetchone()
 
-    return chamado, 201
+    return dict(chamado), 201
 
 
 @app.get("/chamados")
 def listar_chamados():
     """
     Listar todos os chamados
-    Retorna um array JSON com todos os chamados cadastrados em memória ou uma lista vazia quando não houver registros.
+    Consulta o banco SQLite e retorna todos os chamados cadastrados ordenados por ID, ou [] quando não houver registros.
     ---
     tags:
       - Chamados
@@ -152,14 +197,23 @@ def listar_chamados():
                 type: string
                 example: "aberto"
     """
-    return jsonify(chamados), 200
+    conexao = db.get_db()
+    linhas = conexao.execute(
+        """
+        SELECT id, titulo, descricao, solicitante, prioridade, status
+        FROM chamados
+        ORDER BY id
+        """
+    ).fetchall()
+
+    return jsonify([dict(linha) for linha in linhas]), 200
 
 
 @app.get("/chamados/<int:id>")
 def obter_chamado(id):
     """
     Consultar chamado por ID
-    Retorna os dados do chamado correspondente ao identificador informado no caminho.
+    Retorna os dados do chamado armazenado no SQLite correspondente ao identificador informado.
     ---
     tags:
       - Chamados
@@ -202,20 +256,27 @@ def obter_chamado(id):
               type: string
               example: "Chamado não encontrado"
     """
-    for chamado in chamados:
-        if chamado["id"] == id:
-            return chamado, 200
+    conexao = db.get_db()
+    chamado = conexao.execute(
+        """
+        SELECT id, titulo, descricao, solicitante, prioridade, status
+        FROM chamados
+        WHERE id = ?
+        """,
+        (id,),
+    ).fetchone()
 
-    return {
-        "mensagem": "Chamado não encontrado"
-    }, 404
+    if chamado is None:
+        return {"mensagem": "Chamado não encontrado"}, 404
+
+    return dict(chamado), 200
 
 
 @app.put("/chamados/<int:id>")
 def atualizar_chamado(id):
     """
     Atualizar chamado por ID
-    Atualiza os campos editáveis de um chamado existente preservando o seu identificador.
+    Atualiza os campos editáveis de um chamado existente no SQLite preservando o seu identificador.
     ---
     tags:
       - Chamados
@@ -235,24 +296,24 @@ def atualizar_chamado(id):
             - titulo
             - descricao
             - solicitante
-            - status
             - prioridade
+            - status
           properties:
             titulo:
               type: string
-              example: "Impressora sem conexão na rede Wi-Fi"
+              example: "Impressora revisada"
             descricao:
               type: string
-              example: "Cabo de rede verificado, problema persiste no Wi-Fi."
+              example: "Equipamento reconectado e funcionando normalmente."
             solicitante:
               type: string
               example: "Ana"
-            status:
-              type: string
-              example: "em_andamento"
             prioridade:
               type: string
-              example: "alta"
+              example: "baixa"
+            status:
+              type: string
+              example: "fechado"
     responses:
       200:
         description: Chamado atualizado com sucesso
@@ -264,19 +325,27 @@ def atualizar_chamado(id):
               example: 1
             titulo:
               type: string
-              example: "Impressora sem conexão na rede Wi-Fi"
+              example: "Impressora revisada"
             descricao:
               type: string
-              example: "Cabo de rede verificado, problema persiste no Wi-Fi."
+              example: "Equipamento reconectado e funcionando normalmente."
             solicitante:
               type: string
               example: "Ana"
-            status:
-              type: string
-              example: "em_andamento"
             prioridade:
               type: string
-              example: "alta"
+              example: "baixa"
+            status:
+              type: string
+              example: "fechado"
+      400:
+        description: Dados inválidos ou campos obrigatórios ausentes
+        schema:
+          type: object
+          properties:
+            mensagem:
+              type: string
+              example: "O campo 'status' é obrigatório e deve ser um texto não vazio."
       404:
         description: Chamado não encontrado
         schema:
@@ -286,27 +355,51 @@ def atualizar_chamado(id):
               type: string
               example: "Chamado não encontrado"
     """
-    dados = request.get_json()
+    dados, erro = validar_chamado(
+        request.get_json(silent=True),
+        ["titulo", "descricao", "solicitante", "prioridade", "status"],
+    )
+    if erro:
+        return {"mensagem": erro}, 400
 
-    for chamado in chamados:
-        if chamado["id"] == id:
-            chamado["titulo"] = dados["titulo"]
-            chamado["descricao"] = dados["descricao"]
-            chamado["solicitante"] = dados["solicitante"]
-            chamado["status"] = dados["status"]
-            chamado["prioridade"] = dados["prioridade"]
-            return chamado, 200
+    conexao = db.get_db()
+    with conexao:
+        cursor = conexao.execute(
+            """
+            UPDATE chamados
+            SET titulo = ?, descricao = ?, solicitante = ?, prioridade = ?, status = ?
+            WHERE id = ?
+            """,
+            (
+                dados["titulo"],
+                dados["descricao"],
+                dados["solicitante"],
+                dados["prioridade"],
+                dados["status"],
+                id,
+            ),
+        )
 
-    return {
-        "mensagem": "Chamado não encontrado"
-    }, 404
+    if cursor.rowcount == 0:
+        return {"mensagem": "Chamado não encontrado"}, 404
+
+    chamado = conexao.execute(
+        """
+        SELECT id, titulo, descricao, solicitante, prioridade, status
+        FROM chamados
+        WHERE id = ?
+        """,
+        (id,),
+    ).fetchone()
+
+    return dict(chamado), 200
 
 
 @app.delete("/chamados/<int:id>")
 def excluir_chamado(id):
     """
     Excluir chamado por ID
-    Remove o chamado correspondente ao identificador informado em memória.
+    Remove do SQLite o chamado correspondente ao identificador informado.
     ---
     tags:
       - Chamados
@@ -328,11 +421,14 @@ def excluir_chamado(id):
               type: string
               example: "Chamado não encontrado"
     """
-    for indice, chamado in enumerate(chamados):
-        if chamado["id"] == id:
-            chamados.pop(indice)
-            return "", 204
+    conexao = db.get_db()
+    with conexao:
+        cursor = conexao.execute(
+            "DELETE FROM chamados WHERE id = ?",
+            (id,),
+        )
 
-    return {
-        "mensagem": "Chamado não encontrado"
-    }, 404
+    if cursor.rowcount == 0:
+        return {"mensagem": "Chamado não encontrado"}, 404
+
+    return "", 204
